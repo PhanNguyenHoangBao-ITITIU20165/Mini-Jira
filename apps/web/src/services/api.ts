@@ -1,10 +1,11 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from "axios";
+import { useAuthStore } from "@/stores/useAuthStore";
 
-const API_BASE_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000/api/v1";
+const API_BASE_URL = import.meta.env.VITE_API_URL ?? "http://localhost:4000/api";
 
 export const api = axios.create({
   baseURL: API_BASE_URL,
-  withCredentials: true, // Sends HttpOnly accessToken & refreshToken cookies
+  withCredentials: true, // Sends HttpOnly refreshToken cookie
   headers: {
     "Content-Type": "application/json",
   },
@@ -15,24 +16,34 @@ interface RetryableRequestConfig extends InternalAxiosRequestConfig {
 }
 
 interface PendingQueueItem {
-  resolve: () => void;
+  resolve: (token: string) => void;
   reject: (error: unknown) => void;
 }
 
 let isRefreshing = false;
 let failedQueue: PendingQueueItem[] = [];
 
-const flushQueue = (error: unknown | null): void => {
+const flushQueue = (error: unknown | null, token: string | null = null): void => {
   failedQueue.forEach((item) => {
-    if (error) {
+    if (error || !token) {
       item.reject(error);
     } else {
-      item.resolve();
+      item.resolve(token);
     }
   });
   failedQueue = [];
 };
 
+// Request interceptor: attach Authorization Bearer token from Zustand store
+api.interceptors.request.use((config) => {
+  const token = useAuthStore.getState().accessToken;
+  if (token && !config.headers.Authorization) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
+  return config;
+});
+
+// Response interceptor: single-flight refresh token on 401
 api.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
@@ -42,16 +53,22 @@ api.interceptors.response.use(
       return Promise.reject(error);
     }
 
-    // Never retry refresh/login endpoints to avoid infinite loops
     const requestUrl = originalRequest.url ?? "";
-    if (requestUrl.includes("/auth/refresh") || requestUrl.includes("/auth/login")) {
+    if (
+      requestUrl.includes("/auth/refresh") ||
+      requestUrl.includes("/auth/login") ||
+      requestUrl.includes("/auth/register")
+    ) {
       return Promise.reject(error);
     }
 
     if (isRefreshing) {
       return new Promise((resolve, reject) => {
         failedQueue.push({
-          resolve: () => resolve(api(originalRequest)),
+          resolve: (newToken: string) => {
+            originalRequest.headers.Authorization = `Bearer ${newToken}`;
+            resolve(api(originalRequest));
+          },
           reject,
         });
       });
@@ -61,15 +78,38 @@ api.interceptors.response.use(
     isRefreshing = true;
 
     try {
-      await api.post("/auth/refresh");
-      flushQueue(null);
+      const response = await axios.post<{
+        success: true;
+        data: { accessToken: string; user: { id: string; email: string; name: string; avatarUrl: string | null } };
+      }>(`${API_BASE_URL}/auth/refresh`, {}, { withCredentials: true });
+
+      const newToken = response.data.data.accessToken;
+      const user = response.data.data.user;
+      useAuthStore.getState().setSession(user, newToken);
+
+      flushQueue(null, newToken);
+      originalRequest.headers.Authorization = `Bearer ${newToken}`;
       return api(originalRequest);
     } catch (refreshError) {
-      flushQueue(refreshError);
-      window.dispatchEvent(new CustomEvent("auth:session-expired"));
+      flushQueue(refreshError, null);
+      useAuthStore.getState().clearAuth();
+      if (window.location.pathname !== "/login" && window.location.pathname !== "/register") {
+        window.history.pushState({}, "", "/login");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }
       return Promise.reject(refreshError);
     } finally {
       isRefreshing = false;
     }
   },
 );
+
+export const getErrorMessage = (error: unknown, fallback = "Something went wrong"): string => {
+  if (axios.isAxiosError(error)) {
+    const data = error.response?.data as { message?: string } | undefined;
+    if (data?.message) return data.message;
+    if (error.message) return error.message;
+  }
+  if (error instanceof Error) return error.message;
+  return fallback;
+};

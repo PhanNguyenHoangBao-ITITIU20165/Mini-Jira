@@ -1,65 +1,118 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { io, type Socket } from "socket.io-client";
+import { useAuthStore } from "@/stores/useAuthStore";
+import { useBoardStore } from "@/stores/useBoardStore";
+import type { Comment, SocketConnectionStatus, Task } from "@/types";
 
 const SOCKET_URL = import.meta.env.VITE_SOCKET_URL ?? "http://localhost:4000";
 
 export const SOCKET_EVENTS = {
-  PROJECT_JOIN: "project:join",
-  PROJECT_LEAVE: "project:leave",
+  JOIN_PROJECT: "join:project",
+  LEAVE_PROJECT: "leave:project",
   TASK_CREATED: "task:created",
-  TASK_MOVED: "task:moved",
   TASK_UPDATED: "task:updated",
+  TASK_MOVED: "task:moved",
+  TASK_DELETED: "task:deleted",
   COMMENT_ADDED: "comment:added",
 } as const;
 
-interface UseSocketOptions {
-  projectId?: string | null;
-  enabled?: boolean;
-}
-
-export const useSocket = ({ projectId, enabled = true }: UseSocketOptions = {}) => {
-  const socketRef = useRef<Socket | null>(null);
-  const [isConnected, setIsConnected] = useState(false);
+export const useSocket = (projectId: string | null | undefined): SocketConnectionStatus => {
+  const accessToken = useAuthStore((s) => s.accessToken);
+  const userId = useAuthStore((s) => s.user?.id);
+  const [status, setStatus] = useState<SocketConnectionStatus>("offline");
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!accessToken || !projectId) {
+      setStatus("offline");
+      return;
+    }
 
-    const socket = io(SOCKET_URL, {
+    setStatus("reconnecting");
+
+    const socket: Socket = io(SOCKET_URL, {
+      auth: { token: accessToken },
       withCredentials: true,
       autoConnect: true,
-      reconnectionAttempts: 5,
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
     });
 
-    socketRef.current = socket;
-
     const handleConnect = () => {
-      setIsConnected(true);
-      if (projectId) {
-        socket.emit(SOCKET_EVENTS.PROJECT_JOIN, { projectId });
-      }
+      setStatus("live");
+      socket.emit(SOCKET_EVENTS.JOIN_PROJECT, projectId);
     };
 
     const handleDisconnect = () => {
-      setIsConnected(false);
+      setStatus("reconnecting");
+    };
+
+    const handleConnectError = () => {
+      setStatus("reconnecting");
+    };
+
+    const handleTaskCreated = (payload: { projectId: string; task: Task; actorId?: string }) => {
+      if (payload.projectId !== projectId) return;
+      useBoardStore.getState().applySocketTaskCreated(payload.task);
+    };
+
+    const handleTaskUpdated = (payload: { projectId: string; task: Task; actorId?: string }) => {
+      if (payload.projectId !== projectId) return;
+      useBoardStore.getState().applySocketTaskUpdated(payload.task);
+    };
+
+    const handleTaskMoved = (payload: {
+      projectId: string;
+      taskId: string;
+      fromColumnId: string;
+      toColumnId: string;
+      position: number;
+      actorId?: string;
+    }) => {
+      if (payload.projectId !== projectId) return;
+      // Store handler also deduplicates exact matching state so no flicker happens
+      if (payload.actorId && payload.actorId === userId) {
+        useBoardStore.getState().applySocketTaskMoved(payload);
+        return;
+      }
+      useBoardStore.getState().applySocketTaskMoved(payload);
+    };
+
+    const handleTaskDeleted = (payload: { projectId: string; taskId: string }) => {
+      if (payload.projectId !== projectId) return;
+      useBoardStore.getState().applySocketTaskDeleted(payload.taskId);
+    };
+
+    const handleCommentAdded = (payload: {
+      projectId: string;
+      taskId: string;
+      comment: Comment;
+    }) => {
+      if (payload.projectId !== projectId) return;
+      useBoardStore.getState().applySocketCommentAdded(payload.taskId, payload.comment);
     };
 
     socket.on("connect", handleConnect);
     socket.on("disconnect", handleDisconnect);
+    socket.on("connect_error", handleConnectError);
+    socket.io.on("reconnect_attempt", handleDisconnect);
+    socket.on(SOCKET_EVENTS.TASK_CREATED, handleTaskCreated);
+    socket.on(SOCKET_EVENTS.TASK_UPDATED, handleTaskUpdated);
+    socket.on(SOCKET_EVENTS.TASK_MOVED, handleTaskMoved);
+    socket.on(SOCKET_EVENTS.TASK_DELETED, handleTaskDeleted);
+    socket.on(SOCKET_EVENTS.COMMENT_ADDED, handleCommentAdded);
 
     return () => {
-      if (projectId && socket.connected) {
-        socket.emit(SOCKET_EVENTS.PROJECT_LEAVE, { projectId });
+      if (socket.connected) {
+        socket.emit(SOCKET_EVENTS.LEAVE_PROJECT, projectId);
       }
-      socket.off("connect", handleConnect);
-      socket.off("disconnect", handleDisconnect);
+      socket.removeAllListeners();
+      socket.io.removeAllListeners();
       socket.disconnect();
-      socketRef.current = null;
-      setIsConnected(false);
+      setStatus("offline");
     };
-  }, [enabled, projectId]);
+  }, [accessToken, projectId, userId]);
 
-  return {
-    socket: socketRef.current,
-    isConnected,
-  };
+  return status;
 };
